@@ -27,6 +27,12 @@ function guessKeyboard(roundId, level) {
   };
 }
 
+async function isChatAdmin(env, chatId, userId) {
+  const res = await tg(env, "getChatMember", { chat_id: chatId, user_id: userId });
+  const status = res?.result?.status;
+  return status === "administrator" || status === "creator";
+}
+
 async function pickNonRepeatingPlayer(env, chatId) {
   const hist = await env.DB.prepare("SELECT recent_json FROM guess_history WHERE chat_id = ?").bind(chatId).first();
   let recent = [];
@@ -51,7 +57,15 @@ async function pickNonRepeatingPlayer(env, chatId) {
 
 async function startGuessRound(env, chatId, replyToId = null) {
   const existing = await env.DB.prepare("SELECT * FROM guess_games WHERE chat_id = ?").bind(chatId).first();
-  if (existing) return false; // Strict 1-question lock
+  if (existing) {
+    // Auto-clear if older than 5 minutes
+    if (Date.now() - existing.updated_at > 5 * 60 * 1000) {
+      await env.DB.prepare("DELETE FROM guess_games WHERE chat_id = ? AND round_id = ?")
+        .bind(chatId, existing.round_id).run();
+    } else {
+      return existing; // Return active round so caller can re-display or toast
+    }
+  }
 
   const idx = await pickNonRepeatingPlayer(env, chatId);
   const p = CRICKETERS[idx];
@@ -60,7 +74,9 @@ async function startGuessRound(env, chatId, replyToId = null) {
   const ins = await env.DB.prepare(
     "INSERT OR IGNORE INTO guess_games (chat_id, round_id, player_idx, clue_level, updated_at) VALUES (?, ?, ?, 1, ?)"
   ).bind(chatId, roundId, idx, Date.now()).run();
-  if (!ins.meta || ins.meta.changes !== 1) return false;
+  if (!ins.meta || ins.meta.changes !== 1) {
+    return await env.DB.prepare("SELECT * FROM guess_games WHERE chat_id = ?").bind(chatId).first();
+  }
 
   const payload = {
     chat_id: chatId, parse_mode: "HTML",
@@ -69,14 +85,13 @@ async function startGuessRound(env, chatId, replyToId = null) {
   };
   if (replyToId) payload.reply_to_message_id = replyToId;
   await tg(env, "sendMessage", payload);
-  return true;
+  return null; // Started fresh
 }
 
 async function handleSetup(env, origin) {
   if (!env.BOT_TOKEN) return new Response("❌ Missing BOT_TOKEN secret!", { status: 400 });
   if (!env.DB) return new Response("❌ Missing DB binding!", { status: 400 });
 
-  // Keeps your 'players' leaderboard 100% intact while upgrading game tables to V2
   await env.DB.batch([
     env.DB.prepare(`CREATE TABLE IF NOT EXISTS players (
       chat_id TEXT, user_id TEXT, name TEXT, points INTEGER DEFAULT 0,
@@ -105,6 +120,18 @@ async function handleSetup(env, origin) {
   const webhookRes = await tg(env, "setWebhook", {
     url: `${origin}/webhook`, allowed_updates: ["message", "callback_query"]
   });
+  await tg(env, "setMyCommands", {
+    commands: [
+      { command: "hc", description: "Start 1v1 Hand Cricket" },
+      { command: "superover", description: "Start 6-ball Super Over" },
+      { command: "guess", description: "Play 5-Clue Guess the Cricketer" },
+      { command: "endguess", description: "Admin: end current Guess round" },
+      { command: "endhc", description: "End stuck Hand Cricket match" },
+      { command: "top", description: "View GC Leaderboard" },
+      { command: "me", description: "View your stats" },
+      { command: "help", description: "How to play" }
+    ]
+  });
   return new Response(`✅ ICC Prime Arena V2 is LIVE!\n\nPlayers loaded: ${CRICKETERS.length}\nWebhook: ${JSON.stringify(webhookRes)}`, {
     headers: { "Content-Type": "text/plain; charset=utf-8" }
   });
@@ -121,19 +148,45 @@ async function handleMessage(env, msg) {
   if (cmd === "/start" || cmd === "/help") {
     return tg(env, "sendMessage", {
       chat_id: chatId, parse_mode: "HTML",
-      text: `🏏 <b>ICC PRIME ARENA V2</b>\n━━━━━━━━━━━━━━━━\n• /hc — 1v1 Hand Cricket (Broadcast UI)\n• /superover — 6-Ball Super Over\n• /guess — 5-Clue Who Am I? (50→10 pts)\n• /top — GC Leaderboard\n• /me — Your stats & rank\n• /endhc — End stuck match`
+      text: `🏏 <b>ICC PRIME ARENA V2</b>\n━━━━━━━━━━━━━━━━\n• /hc — 1v1 Hand Cricket (Broadcast UI)\n• /superover — 6-Ball Super Over\n• /guess — 5-Clue Who Am I? (50→10 pts)\n• /endguess — Force-end active Guess (Admins)\n• /endhc — End stuck Hand Cricket match\n• /top — GC Leaderboard\n• /me — Your stats & rank`
     });
   }
   if (cmd === "/hc") return startHC(env, msg, 0);
   if (cmd === "/superover") return startHC(env, msg, 6);
   if (cmd === "/endhc") return endHC(env, msg);
 
-  if (cmd === "/guess") {
-    const started = await startGuessRound(env, chatId, msg.message_id);
-    if (!started) {
+  if (cmd === "/endguess") {
+    const round = await env.DB.prepare("SELECT * FROM guess_games WHERE chat_id = ?").bind(chatId).first();
+    if (!round) return tg(env, "sendMessage", { chat_id: chatId, text: "No active Guess round right now! Type /guess to start one." });
+
+    const isPrivate = msg.chat.type === "private";
+    const isStale = Date.now() - round.updated_at > 2 * 60 * 1000;
+    const admin = isPrivate || isStale || await isChatAdmin(env, chatId, userId);
+
+    if (!admin) {
       return tg(env, "sendMessage", {
         chat_id: chatId, reply_to_message_id: msg.message_id,
-        text: "⏳ A cricketer is already active above! Answer or reveal it first."
+        text: "⏳ Only GC admins can force-end a fresh round (or wait 2 mins)."
+      });
+    }
+
+    await env.DB.prepare("DELETE FROM guess_games WHERE chat_id = ? AND round_id = ?").bind(chatId, round.round_id).run();
+    const p = CRICKETERS[round.player_idx];
+    return tg(env, "sendMessage", {
+      chat_id: chatId, parse_mode: "HTML",
+      text: `🛑 <b>Round ended by ${esc(name)}!</b>\nThe cricketer was <b>${esc(p.name)}</b>.`,
+      reply_markup: { inline_keyboard: [[{ text: "🔄 Next Cricketer", callback_data: "guess_next" }]] }
+    });
+  }
+
+  if (cmd === "/guess") {
+    const active = await startGuessRound(env, chatId, msg.message_id);
+    if (active) {
+      const p = CRICKETERS[active.player_idx];
+      return tg(env, "sendMessage", {
+        chat_id: chatId, reply_to_message_id: msg.message_id, parse_mode: "HTML",
+        text: `📌 <i>Active round brought down:</i>\n\n${guessCardText(p, active.clue_level)}`,
+        reply_markup: guessKeyboard(active.round_id, active.clue_level)
       });
     }
     return;
@@ -187,9 +240,9 @@ async function handleCallback(env, cb) {
   if (data.startsWith("hc_")) return handleHCCallback(env, cb, toast);
 
   if (data === "guess_next") {
-    const started = await startGuessRound(env, chatId);
-    if (!started) {
-      return toast("⚠️ A question is already active in the GC! Answer or reveal it first.", true);
+    const active = await startGuessRound(env, chatId);
+    if (active) {
+      return toast("⚠️ A question is already active! Type /guess to bring it down or /endguess to skip it.", true);
     }
     return toast("Dropping next cricketer!");
   }
@@ -250,4 +303,3 @@ export default {
     }
   }
 };
-    
