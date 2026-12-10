@@ -1,4 +1,8 @@
 name = "iccprime-bot"
 main = "worker.js"
 compatibility_date = "2026-01-01"
-# v1
+
+[[d1_databases]]
+binding = "DB"
+database_name = "iccprime-db"
+database_id = "0d513028-5125-43ce-8f36-7f6c2e901854"
