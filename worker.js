@@ -1,67 +1,111 @@
 import { CRICKETERS, esc, randId, norm, tg, addStats } from "./data.js";
 import { startHC, endHC, handleHCCallback } from "./hc.js";
 
+const CLUE_POINTS = [50, 40, 30, 20, 10];
+
+function guessCardText(player, level) {
+  const pts = CLUE_POINTS[level - 1] || 10;
+  const shown = player.clues.slice(0, level).map((c, i) => `<b>${i + 1}.</b> ${esc(c)}`).join("\n");
+  return (
+    `🕵️ <b>WHO AM I?</b>  •  <code>Clue ${level}/5</code>  •  <b>+${pts} pts</b>\n` +
+    `<blockquote>${shown}</blockquote>\n` +
+    `💬 <i>Type the cricketer's name in chat!</i>`
+  );
+}
+
+function guessKeyboard(roundId, level) {
+  if (level < 5) {
+    return {
+      inline_keyboard: [[
+        { text: `💡 Next Clue (${CLUE_POINTS[level]} pts)`, callback_data: `guess_clue:${roundId}` },
+        { text: "🏳️ Reveal", callback_data: `guess_reveal:${roundId}` }
+      ]]
+    };
+  }
+  return {
+    inline_keyboard: [[{ text: "🏳️ Reveal Answer", callback_data: `guess_reveal:${roundId}` }]]
+  };
+}
+
+async function pickNonRepeatingPlayer(env, chatId) {
+  const hist = await env.DB.prepare("SELECT recent_json FROM guess_history WHERE chat_id = ?").bind(chatId).first();
+  let recent = [];
+  try { recent = hist ? JSON.parse(hist.recent_json) : []; } catch { recent = []; }
+
+  const pool = [];
+  for (let i = 0; i < CRICKETERS.length; i++) {
+    if (!recent.includes(i)) pool.push(i);
+  }
+  const idx = pool.length
+    ? pool[Math.floor(Math.random() * pool.length)]
+    : Math.floor(Math.random() * CRICKETERS.length);
+
+  recent.push(idx);
+  const maxKeep = Math.max(1, CRICKETERS.length - 12);
+  if (recent.length > maxKeep) recent = recent.slice(-maxKeep);
+
+  await env.DB.prepare("INSERT OR REPLACE INTO guess_history (chat_id, recent_json) VALUES (?, ?)")
+    .bind(chatId, JSON.stringify(recent)).run();
+  return idx;
+}
+
 async function startGuessRound(env, chatId, replyToId = null) {
-  const idx = Math.floor(Math.random() * CRICKETERS.length);
+  const existing = await env.DB.prepare("SELECT * FROM guess_games WHERE chat_id = ?").bind(chatId).first();
+  if (existing) return false; // Strict 1-question lock
+
+  const idx = await pickNonRepeatingPlayer(env, chatId);
   const p = CRICKETERS[idx];
   const roundId = randId();
 
-  await env.DB.prepare(
-    "INSERT OR REPLACE INTO guess_games (chat_id, round_id, player_idx, hint_used, updated_at) VALUES (?, ?, ?, 0, ?)"
+  const ins = await env.DB.prepare(
+    "INSERT OR IGNORE INTO guess_games (chat_id, round_id, player_idx, clue_level, updated_at) VALUES (?, ?, ?, 1, ?)"
   ).bind(chatId, roundId, idx, Date.now()).run();
+  if (!ins.meta || ins.meta.changes !== 1) return false;
 
   const payload = {
     chat_id: chatId, parse_mode: "HTML",
-    text: `🕵️ <b>GUESS THE CRICKETER!</b>\n━━━━━━━━━━━━━━━━\n${p.clue}\n\n💬 Type the player's name in chat! (+25 pts)`,
-    reply_markup: { inline_keyboard: [[
-      { text: "💡 Hint", callback_data: `guess_hint:${roundId}` },
-      { text: "⏭️ Skip", callback_data: `guess_skip:${roundId}` }
-    ]] }
+    text: guessCardText(p, 1),
+    reply_markup: guessKeyboard(roundId, 1)
   };
   if (replyToId) payload.reply_to_message_id = replyToId;
   await tg(env, "sendMessage", payload);
+  return true;
 }
 
 async function handleSetup(env, origin) {
-  if (!env.BOT_TOKEN) return new Response("❌ Missing BOT_TOKEN secret in Worker Settings!", { status: 400 });
-  if (!env.DB) return new Response("❌ Missing DB binding in Worker Bindings!", { status: 400 });
+  if (!env.BOT_TOKEN) return new Response("❌ Missing BOT_TOKEN secret!", { status: 400 });
+  if (!env.DB) return new Response("❌ Missing DB binding!", { status: 400 });
 
+  // Keeps your 'players' leaderboard 100% intact while upgrading game tables to V2
   await env.DB.batch([
     env.DB.prepare(`CREATE TABLE IF NOT EXISTS players (
       chat_id TEXT, user_id TEXT, name TEXT, points INTEGER DEFAULT 0,
       wins INTEGER DEFAULT 0, runs INTEGER DEFAULT 0, guesses INTEGER DEFAULT 0,
       PRIMARY KEY (chat_id, user_id)
     )`),
-    env.DB.prepare(`CREATE TABLE IF NOT EXISTS hc_games (
+    env.DB.prepare("DROP TABLE IF EXISTS hc_games"),
+    env.DB.prepare(`CREATE TABLE hc_games (
       chat_id TEXT PRIMARY KEY, match_id TEXT, status TEXT, max_balls INTEGER DEFAULT 0,
       p1_id TEXT, p1_name TEXT, p2_id TEXT, p2_name TEXT, target_id TEXT, toss_winner TEXT,
       batter_id TEXT, batter_name TEXT, bowler_id TEXT, bowler_name TEXT,
       innings INTEGER DEFAULT 1, score1 INTEGER DEFAULT 0, score2 INTEGER DEFAULT 0,
       balls INTEGER DEFAULT 0, target INTEGER DEFAULT 0, bat_move INTEGER, bowl_move INTEGER,
-      resolving INTEGER DEFAULT 0, last_event TEXT DEFAULT '', updated_at INTEGER
+      resolving INTEGER DEFAULT 0, ball_log TEXT DEFAULT '', last_event TEXT DEFAULT '', updated_at INTEGER
     )`),
-    env.DB.prepare(`CREATE TABLE IF NOT EXISTS guess_games (
+    env.DB.prepare("DROP TABLE IF EXISTS guess_games"),
+    env.DB.prepare(`CREATE TABLE guess_games (
       chat_id TEXT PRIMARY KEY, round_id TEXT, player_idx INTEGER,
-      hint_used INTEGER DEFAULT 0, updated_at INTEGER
+      clue_level INTEGER DEFAULT 1, updated_at INTEGER
+    )`),
+    env.DB.prepare(`CREATE TABLE IF NOT EXISTS guess_history (
+      chat_id TEXT PRIMARY KEY, recent_json TEXT DEFAULT '[]'
     )`)
   ]);
 
   const webhookRes = await tg(env, "setWebhook", {
     url: `${origin}/webhook`, allowed_updates: ["message", "callback_query"]
   });
-  await tg(env, "setMyCommands", {
-    commands: [
-      { command: "hc", description: "Start 1v1 Hand Cricket" },
-      { command: "superover", description: "Start 6-ball Super Over" },
-      { command: "guess", description: "Play Guess the Cricketer" },
-      { command: "top", description: "View GC Leaderboard" },
-      { command: "me", description: "View your stats" },
-      { command: "endhc", description: "End stuck Hand Cricket match" },
-      { command: "help", description: "How to play" }
-    ]
-  });
-
-  return new Response(`✅ ICC Prime Arena Bot is LIVE!\n\nDatabase tables: READY\nWebhook: ${JSON.stringify(webhookRes)}`, {
+  return new Response(`✅ ICC Prime Arena V2 is LIVE!\n\nPlayers loaded: ${CRICKETERS.length}\nWebhook: ${JSON.stringify(webhookRes)}`, {
     headers: { "Content-Type": "text/plain; charset=utf-8" }
   });
 }
@@ -77,13 +121,23 @@ async function handleMessage(env, msg) {
   if (cmd === "/start" || cmd === "/help") {
     return tg(env, "sendMessage", {
       chat_id: chatId, parse_mode: "HTML",
-      text: `🏏 <b>ICC PRIME ARENA</b>\n━━━━━━━━━━━━━━━━\n• /hc — 1v1 Hand Cricket\n• /superover — 6-Ball Super Over\n• /guess — Guess the Cricketer (+25 pts)\n• /top — GC Leaderboard\n• /me — Your stats & rank\n• /endhc — Cancel stuck match`
+      text: `🏏 <b>ICC PRIME ARENA V2</b>\n━━━━━━━━━━━━━━━━\n• /hc — 1v1 Hand Cricket (Broadcast UI)\n• /superover — 6-Ball Super Over\n• /guess — 5-Clue Who Am I? (50→10 pts)\n• /top — GC Leaderboard\n• /me — Your stats & rank\n• /endhc — End stuck match`
     });
   }
   if (cmd === "/hc") return startHC(env, msg, 0);
   if (cmd === "/superover") return startHC(env, msg, 6);
   if (cmd === "/endhc") return endHC(env, msg);
-  if (cmd === "/guess") return startGuessRound(env, chatId, msg.message_id);
+
+  if (cmd === "/guess") {
+    const started = await startGuessRound(env, chatId, msg.message_id);
+    if (!started) {
+      return tg(env, "sendMessage", {
+        chat_id: chatId, reply_to_message_id: msg.message_id,
+        text: "⏳ A cricketer is already active above! Answer or reveal it first."
+      });
+    }
+    return;
+  }
 
   if (cmd === "/top") {
     const { results } = await env.DB.prepare(
@@ -113,11 +167,11 @@ async function handleMessage(env, msg) {
 
     const del = await env.DB.prepare("DELETE FROM guess_games WHERE chat_id = ? AND round_id = ?").bind(chatId, round.round_id).run();
     if (del.meta && del.meta.changes === 1) {
-      const pts = round.hint_used ? 15 : 25;
+      const pts = CLUE_POINTS[round.clue_level - 1] || 10;
       await addStats(env, chatId, userId, name, { points: pts, guesses: 1 });
       return tg(env, "sendMessage", {
         chat_id: chatId, reply_to_message_id: msg.message_id, parse_mode: "HTML",
-        text: `🎉 <b>CORRECT!</b> It's <b>${esc(player.name)}</b>!\n<b>${esc(name)}</b> wins <b>+${pts} pts</b>! 🔥`,
+        text: `🎉 <b>CRACKED ON CLUE ${round.clue_level}!</b>\nIt's <b>${esc(player.name)}</b>!\n<b>${esc(name)}</b> wins <b>+${pts} pts</b>! 🔥`,
         reply_markup: { inline_keyboard: [[{ text: "🔄 Next Cricketer", callback_data: "guess_next" }]] }
       });
     }
@@ -133,33 +187,47 @@ async function handleCallback(env, cb) {
   if (data.startsWith("hc_")) return handleHCCallback(env, cb, toast);
 
   if (data === "guess_next") {
-    await toast("Dropping next cricketer!");
-    return startGuessRound(env, chatId);
+    const started = await startGuessRound(env, chatId);
+    if (!started) {
+      return toast("⚠️ A question is already active in the GC! Answer or reveal it first.", true);
+    }
+    return toast("Dropping next cricketer!");
   }
-  if (data.startsWith("guess_hint:")) {
+
+  if (data.startsWith("guess_clue:")) {
     const roundId = data.split(":")[1];
     const round = await env.DB.prepare("SELECT * FROM guess_games WHERE chat_id = ? AND round_id = ?").bind(chatId, roundId).first();
-    if (!round) return toast("This round already ended!");
+    if (!round) return toast("This round already ended!", true);
+    if (round.clue_level >= 5) return toast("All 5 clues are already shown!", true);
+
+    const nextLevel = round.clue_level + 1;
+    const upd = await env.DB.prepare(
+      "UPDATE guess_games SET clue_level = ?, updated_at = ? WHERE chat_id = ? AND round_id = ? AND clue_level = ?"
+    ).bind(nextLevel, Date.now(), chatId, roundId, round.clue_level).run();
+    if (!upd.meta || upd.meta.changes !== 1) return toast("Clue already unlocked!");
+
     const p = CRICKETERS[round.player_idx];
-    await env.DB.prepare("UPDATE guess_games SET hint_used = 1 WHERE chat_id = ? AND round_id = ?").bind(chatId, roundId).run();
-    await toast("Hint unlocked! (+15 pts)");
+    await toast(`Clue ${nextLevel} unlocked! (+${CLUE_POINTS[nextLevel - 1]} pts)`);
     return tg(env, "editMessageText", {
       chat_id: chatId, message_id: msgId, parse_mode: "HTML",
-      text: `🕵️ <b>GUESS THE CRICKETER!</b>\n━━━━━━━━━━━━━━━━\n${p.clue}\n💡 <b>Hint:</b> ${p.hint}\n\n💬 Type the player's name in chat! (+15 pts)`,
-      reply_markup: { inline_keyboard: [[{ text: "⏭️ Skip", callback_data: `guess_skip:${roundId}` }]] }
+      text: guessCardText(p, nextLevel),
+      reply_markup: guessKeyboard(roundId, nextLevel)
     });
   }
-  if (data.startsWith("guess_skip:")) {
+
+  if (data.startsWith("guess_reveal:")) {
     const roundId = data.split(":")[1];
     const round = await env.DB.prepare("SELECT * FROM guess_games WHERE chat_id = ? AND round_id = ?").bind(chatId, roundId).first();
-    if (!round) return toast("This round already ended!");
+    if (!round) return toast("This round already ended!", true);
+
     const del = await env.DB.prepare("DELETE FROM guess_games WHERE chat_id = ? AND round_id = ?").bind(chatId, roundId).run();
-    if (!del.meta || del.meta.changes !== 1) return toast("Already skipped!");
+    if (!del.meta || del.meta.changes !== 1) return toast("Already revealed!");
+
     const p = CRICKETERS[round.player_idx];
-    await toast("Skipped!");
+    await toast("Answer revealed!");
     return tg(env, "editMessageText", {
       chat_id: chatId, message_id: msgId, parse_mode: "HTML",
-      text: `⏭️ <b>Skipped!</b> The cricketer was <b>${esc(p.name)}</b>.\n${p.clue}`,
+      text: `🏳️ <b>REVEALED!</b> The cricketer was <b>${esc(p.name)}</b>.\n<blockquote>${esc(p.clues[4])}</blockquote>`,
       reply_markup: { inline_keyboard: [[{ text: "🔄 Next Cricketer", callback_data: "guess_next" }]] }
     });
   }
@@ -176,10 +244,10 @@ export default {
         else if (update.callback_query) await handleCallback(env, update.callback_query);
         return new Response("OK");
       }
-      return new Response("🏏 ICC Prime Arena Bot is running! Visit /setup once to connect.");
+      return new Response("🏏 ICC Prime Arena V2 is running!");
     } catch (err) {
       return new Response("OK");
     }
   }
 };
-  
+    
