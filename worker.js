@@ -2,6 +2,7 @@ import { CRICKETERS, esc, randId, norm, tg, addStats } from "./data.js";
 import { startHC, endHC, handleHCCallback } from "./hc.js";
 
 const CLUE_POINTS = [50, 40, 30, 20, 10];
+const HINT_COOLDOWN_MS = 10000;
 
 function guessCardText(player, level) {
   const pts = CLUE_POINTS[level - 1] || 10;
@@ -17,13 +18,14 @@ function guessKeyboard(roundId, level) {
   if (level < 5) {
     return {
       inline_keyboard: [[
-        { text: `💡 Next Clue (${CLUE_POINTS[level]} pts)`, callback_data: `guess_clue:${roundId}` },
-        { text: "🏳️ Reveal", callback_data: `guess_reveal:${roundId}` }
+        { text: `💡 Next Clue (${CLUE_POINTS[level]} pts)`, callback_data: `guess_clue:${roundId}` }
       ]]
     };
   }
   return {
-    inline_keyboard: [[{ text: "🏳️ Reveal Answer", callback_data: `guess_reveal:${roundId}` }]]
+    inline_keyboard: [[
+      { text: "🏳️ Reveal Answer", callback_data: `guess_reveal:${roundId}` }
+    ]]
   };
 }
 
@@ -58,12 +60,11 @@ async function pickNonRepeatingPlayer(env, chatId) {
 async function startGuessRound(env, chatId, replyToId = null) {
   const existing = await env.DB.prepare("SELECT * FROM guess_games WHERE chat_id = ?").bind(chatId).first();
   if (existing) {
-    // Auto-clear if older than 5 minutes
     if (Date.now() - existing.updated_at > 5 * 60 * 1000) {
       await env.DB.prepare("DELETE FROM guess_games WHERE chat_id = ? AND round_id = ?")
         .bind(chatId, existing.round_id).run();
     } else {
-      return existing; // Return active round so caller can re-display or toast
+      return existing;
     }
   }
 
@@ -85,7 +86,7 @@ async function startGuessRound(env, chatId, replyToId = null) {
   };
   if (replyToId) payload.reply_to_message_id = replyToId;
   await tg(env, "sendMessage", payload);
-  return null; // Started fresh
+  return null;
 }
 
 async function handleSetup(env, origin) {
@@ -253,6 +254,12 @@ async function handleCallback(env, cb) {
     if (!round) return toast("This round already ended!", true);
     if (round.clue_level >= 5) return toast("All 5 clues are already shown!", true);
 
+    const elapsed = Date.now() - (round.updated_at || 0);
+    if (elapsed < HINT_COOLDOWN_MS) {
+      const wait = Math.ceil((HINT_COOLDOWN_MS - elapsed) / 1000);
+      return toast(`⏳ Cooldown! Wait ${wait}s before unlocking the next clue.`, true);
+    }
+
     const nextLevel = round.clue_level + 1;
     const upd = await env.DB.prepare(
       "UPDATE guess_games SET clue_level = ?, updated_at = ? WHERE chat_id = ? AND round_id = ? AND clue_level = ?"
@@ -272,6 +279,7 @@ async function handleCallback(env, cb) {
     const roundId = data.split(":")[1];
     const round = await env.DB.prepare("SELECT * FROM guess_games WHERE chat_id = ? AND round_id = ?").bind(chatId, roundId).first();
     if (!round) return toast("This round already ended!", true);
+    if (round.clue_level < 5) return toast("🔒 Unlock all 5 clues before revealing!", true);
 
     const del = await env.DB.prepare("DELETE FROM guess_games WHERE chat_id = ? AND round_id = ?").bind(chatId, roundId).run();
     if (!del.meta || del.meta.changes !== 1) return toast("Already revealed!");
